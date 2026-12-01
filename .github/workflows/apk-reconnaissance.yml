@@ -2,14 +2,27 @@ name: APK Reconnaissance
 
 on:
   workflow_dispatch:
+    inputs:
+      apk_subpath:
+        description: 'Relative path to a specific APK inside the repo (leave empty to auto-detect the latest)'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - '*.apk'
 
 permissions:
   contents: read
 
+concurrency:
+  group: apk-reconnaissance-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
 
     steps:
       - name: Show runner specs
@@ -21,7 +34,7 @@ jobs:
           echo "=================================="
 
       - name: Checkout APK repository (with Git LFS)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: skyro777/3A-UpdateStop
           ref: main
@@ -29,36 +42,123 @@ jobs:
           lfs: true
           persist-credentials: false
 
+      - name: Select the latest 3A CLOUD UPDATE APK
+        id: select-apk
+        shell: bash
+        env:
+          APK_SUBPATH: ${{ github.event.inputs.apk_subpath }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+
+          python3 - <<'PY' > "$RUNNER_TEMP/apk-selection.txt"
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          repo = Path("apk-repo")
+          subpath = os.environ.get("APK_SUBPATH", "").strip()
+
+          def is_lfs_pointer(p):
+              try:
+                  if p.stat().st_size > 512:
+                      return False
+                  with p.open("rb") as f:
+                      return f.read(128).startswith(b"version https://git-lfs.github.com/spec/v1")
+              except OSError:
+                  return True
+
+          def version_tuple(name):
+              m = re.search(r"(?<!\d)(\d+(?:\.\d+)+)(?!\d)", name)
+              return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+          if subpath:
+              candidates = [repo / subpath]
+          else:
+              all_apks = [p for p in repo.rglob("*")
+                          if p.is_file() and p.suffix.lower() == ".apk" and ".git" not in p.parts]
+              preferred = [p for p in all_apks
+                           if re.match(r"(?i)^3a[\s_-]*cloud[\s_-]*(?:gaming[\s_-]*)?update", p.stem)]
+              candidates = preferred or all_apks
+
+          candidates = [p for p in candidates if p.is_file()]
+          if not candidates:
+              print("::error::No APK file was found in the checked-out repository.", file=sys.stderr)
+              sys.exit(1)
+
+          usable = [p for p in candidates if not is_lfs_pointer(p)]
+          if not usable:
+              print("::error::APK file(s) present but only Git-LFS pointers were downloaded. LFS fetch failed.", file=sys.stderr)
+              sys.exit(1)
+
+          selected = max(usable, key=lambda p: (version_tuple(p.stem), p.stat().st_mtime_ns, p.name.casefold()))
+          vt = version_tuple(selected.stem)
+          vlabel = ".".join(map(str, vt)) if vt else ""
+          print(f"{selected.as_posix()}\t{selected.name}\t{vlabel}")
+          print(f"Found {len(candidates)} APK candidate(s); using: {selected}", file=sys.stderr)
+          PY
+
+          IFS=$'\t' read -r APK_PATH APK_FILE APK_VERSION < "$RUNNER_TEMP/apk-selection.txt"
+
+          if [[ -z "${APK_PATH:-}" || -z "${APK_FILE:-}" ]]; then
+            echo "::error::Could not determine the APK path from the repository."
+            exit 1
+          fi
+
+          if [[ -z "$APK_VERSION" ]]; then APK_VERSION="unknown"; fi
+          ARTIFACT_VERSION="${APK_VERSION//./-}"
+
+          {
+            echo "APK_PATH=$APK_PATH"
+            echo "APK_FILE=$APK_FILE"
+            echo "APK_VERSION_FILENAME=$APK_VERSION"
+            echo "ARTIFACT_VERSION=$ARTIFACT_VERSION"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "Selected APK: $APK_PATH"
+            echo "Filename: $APK_FILE"
+            echo "Filename version: $APK_VERSION"
+          } | tee report/apk-selection.txt
+
       - name: Verify APK and Git LFS download
         shell: bash
         run: |
           set -euo pipefail
-          APK="apk-repo/3A CLOUD GAMING UPDATE.apk"
 
-          if [[ ! -f "$APK" ]]; then
-            echo "::error::APK file is missing: $APK"
+          if [[ ! -f "$APK_PATH" ]]; then
+            echo "::error::APK file is missing: $APK_PATH"
             exit 1
           fi
 
-          if head -n 1 "$APK" | grep -q 'version https://git-lfs.github.com/spec/v1'; then
+          if head -n 1 "$APK_PATH" | grep -q 'version https://git-lfs.github.com/spec/v1'; then
             echo "::error::Git LFS pointer found instead of the APK binary."
+            exit 1
+          fi
+
+          APK_SIZE_BYTES="$(stat -c '%s' "$APK_PATH")"
+          if [[ "$APK_SIZE_BYTES" -lt 1024 ]]; then
+            echo "::error::The APK is unexpectedly small ($APK_SIZE_BYTES bytes)."
             exit 1
           fi
 
           mkdir -p report
           {
-            echo "APK path: $APK"
-            echo "APK size: $(du -h "$APK" | cut -f1)"
-            echo "File type: $(file -b "$APK")"
-            echo "SHA-256: $(sha256sum "$APK" | awk '{print $1}')"
+            echo "APK path: $APK_PATH"
+            echo "APK size: $(du -h "$APK_PATH" | cut -f1) ($APK_SIZE_BYTES bytes)"
+            echo "File type: $(file -b "$APK_PATH")"
+            echo "MD-5: $(md5sum "$APK_PATH" | awk '{print $1}')"
+            echo "SHA-1: $(sha1sum "$APK_PATH" | awk '{print $1}')"
+            echo "SHA-256: $(sha256sum "$APK_PATH" | awk '{print $1}')"
           } | tee report/input-file.txt
 
           echo "Checking ZIP/APK integrity..."
-          unzip -t "$APK" > report/zip-integrity.txt
+          unzip -t "$APK_PATH" > report/zip-integrity.txt
           tail -n 2 report/zip-integrity.txt
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -70,13 +170,12 @@ jobs:
 
       - name: Install Android build tools
         run: |
-          sdkmanager "build-tools;35.0.0"
+          sdkmanager "build-tools;36.0.0" || sdkmanager "build-tools;35.0.0"
 
       - name: Inspect APK structure and metadata
         shell: bash
         run: |
           set -u
-          APK="apk-repo/3A CLOUD GAMING UPDATE.apk"
           mkdir -p report
 
           capture() {
@@ -91,29 +190,30 @@ jobs:
             fi
           }
 
-          echo "Android SDK command-line tools:" > report/tool-versions.txt
+          echo "Tool versions:" > report/tool-versions.txt
           apkanalyzer --version >> report/tool-versions.txt 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version >> report/tool-versions.txt 2>&1 || true
 
-          capture apk-summary apkanalyzer apk summary "$APK"
-          capture apk-file-size apkanalyzer apk file-size "$APK"
-          capture apk-features apkanalyzer apk features "$APK"
+          capture apk-summary apkanalyzer apk summary "$APK_PATH"
+          capture apk-file-size apkanalyzer apk file-size "$APK_PATH"
+          capture apk-features apkanalyzer apk features "$APK_PATH"
 
-          capture application-id apkanalyzer manifest application-id "$APK"
-          capture version-name apkanalyzer manifest version-name "$APK"
-          capture version-code apkanalyzer manifest version-code "$APK"
-          capture min-sdk apkanalyzer manifest min-sdk "$APK"
-          capture target-sdk apkanalyzer manifest target-sdk "$APK"
-          capture debuggable apkanalyzer manifest debuggable "$APK"
-          capture permissions apkanalyzer manifest permissions "$APK"
+          capture application-id apkanalyzer manifest application-id "$APK_PATH"
+          capture version-name apkanalyzer manifest version-name "$APK_PATH"
+          capture version-code apkanalyzer manifest version-code "$APK_PATH"
+          capture min-sdk apkanalyzer manifest min-sdk "$APK_PATH"
+          capture target-sdk apkanalyzer manifest target-sdk "$APK_PATH"
+          capture debuggable apkanalyzer manifest debuggable "$APK_PATH"
+          capture permissions apkanalyzer manifest permissions "$APK_PATH"
 
-          capture dex-list apkanalyzer dex list "$APK"
-          capture dex-method-references apkanalyzer dex references "$APK"
-          capture dex-packages-defined apkanalyzer dex packages --defined-only "$APK"
+          capture dex-list apkanalyzer dex list "$APK_PATH"
+          capture dex-method-references apkanalyzer dex references "$APK_PATH"
+          capture dex-packages-defined apkanalyzer dex packages --defined-only "$APK_PATH"
 
-          capture apk-file-list apkanalyzer files list "$APK"
-          capture resource-packages apkanalyzer resources packages "$APK"
+          capture apk-file-list apkanalyzer files list "$APK_PATH"
+          capture resource-packages apkanalyzer resources packages "$APK_PATH"
 
-          if apkanalyzer manifest print "$APK" > report/manifest.xml 2> report/manifest-errors.txt; then
+          if apkanalyzer manifest print "$APK_PATH" > report/manifest.xml 2> report/manifest-errors.txt; then
             echo "Manifest XML decoded successfully."
           else
             echo "Manifest XML decoding failed; see report/manifest-errors.txt."
@@ -121,32 +221,44 @@ jobs:
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
           BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+          echo "Using build-tools directory: $BUILD_TOOLS" >> report/tool-versions.txt
 
           if [[ -x "$BUILD_TOOLS/aapt" ]]; then
-            "$BUILD_TOOLS/aapt" dump badging "$APK" > report/aapt-badging.txt 2>&1 || true
-            "$BUILD_TOOLS/aapt" dump permissions "$APK" > report/aapt-permissions.txt 2>&1 || true
+            "$BUILD_TOOLS/aapt" dump badging "$APK_PATH" > report/aapt-badging.txt 2>&1 || true
+            "$BUILD_TOOLS/aapt" dump permissions "$APK_PATH" > report/aapt-permissions.txt 2>&1 || true
           else
             echo "aapt executable not found under $SDK_ROOT/build-tools" > report/aapt-badging.txt
           fi
 
+          if [[ -x "$BUILD_TOOLS/aapt2" ]]; then
+            "$BUILD_TOOLS/aapt2" dump badging "$APK_PATH" > report/aapt2-badging.txt 2>&1 || true
+            "$BUILD_TOOLS/aapt2" dump permissions "$APK_PATH" > report/aapt2-permissions.txt 2>&1 || true
+          else
+            echo "aapt2 executable not found under $SDK_ROOT/build-tools" > report/aapt2-badging.txt
+          fi
+
           if [[ -x "$BUILD_TOOLS/apksigner" ]]; then
-            if "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" > report/signature.txt 2>&1; then
-              echo "APK signature verification completed."
-            else
-              echo "APK signature verification returned a non-zero status; inspect signature.txt."
-            fi
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK_PATH" > report/signature.txt 2>&1 \
+              || echo "[apksigner verify returned non-zero status]" >> report/signature.txt
+            echo "APK signature verification completed."
           else
             echo "apksigner executable not found." > report/signature.txt
           fi
 
-      - name: Build readable APK inventory
+          if keytool -printcert -jarfile "$APK_PATH" > report/keytool-certs.txt 2>&1; then
+            echo "v1/JAR certificate chain decoded."
+          else
+            echo "[keytool found no v1 (JAR) signature - likely a v2/v3-only signed APK]" >> report/keytool-certs.txt
+          fi
+
+      - name: Build deep APK inventory, alignment, security and JSON report
         shell: bash
         run: |
-          set -euo pipefail
-          APK="apk-repo/3A CLOUD GAMING UPDATE.apk"
-
-          python3 - "$APK" > report/apk-inventory.txt <<'PY'
+          set -u
+          python3 - "$APK_PATH" "$APK_VERSION_FILENAME" > report/apk-inventory.txt <<'PY'
           import collections
+          import hashlib
+          import json
           import os
           import re
           import struct
@@ -155,8 +267,10 @@ jobs:
           import xml.etree.ElementTree as ET
 
           apk_path = sys.argv[1]
+          version_from_filename = sys.argv[2]
           report_dir = "report"
           android_ns = "{http://schemas.android.com/apk/res/android}"
+          report = {"generated_for": os.path.basename(apk_path)}
 
           def human_size(value):
               units = ["B", "KB", "MB", "GB", "TB"]
@@ -167,39 +281,38 @@ jobs:
                   amount /= 1024
 
           with zipfile.ZipFile(apk_path) as apk:
-              files = [item for item in apk.infolist() if not item.is_dir()]
-              names = [item.filename for item in files]
-              name_set = set(names)
+              files = [i for i in apk.infolist() if not i.is_dir()]
+              names = [i.filename for i in files]
+              lower_names = [n.lower() for n in names]
 
               print("APK INVENTORY")
               print("=============")
               print(f"Archive entries (files): {len(files)}")
               print(f"Uncompressed total: {human_size(sum(x.file_size for x in files))}")
               print()
+              report["zip"] = {"entries": len(files),
+                               "uncompressed_bytes": sum(x.file_size for x in files)}
 
               top_dirs = collections.Counter(
-                  (name.split("/", 1)[0] if "/" in name else "[root]")
-                  for name in names
-              )
+                  (n.split("/", 1)[0] if "/" in n else "[root]") for n in names)
               print("TOP-LEVEL CONTENT COUNTS")
               for key, value in top_dirs.most_common():
                   print(f"  {key}: {value}")
               print()
 
               extensions = collections.Counter(
-                  os.path.splitext(name)[1].lower() or "[no extension]"
-                  for name in names
-              )
+                  (os.path.splitext(n)[1].lower() or "[no extension]") for n in names)
               print("FILE EXTENSIONS (most common)")
               for key, value in extensions.most_common(30):
                   print(f"  {key}: {value}")
               print()
 
+              # ---- DEX header analysis ----
               dex_entries = sorted(
-                  [item for item in files if re.fullmatch(r"classes(?:\d+)?\.dex", os.path.basename(item.filename))],
-                  key=lambda item: (0 if item.filename == "classes.dex" else int(re.search(r"(\d+)", item.filename).group(1)))
-              )
+                  [i for i in files if re.fullmatch(r"classes(?:\d+)?\.dex", os.path.basename(i.filename))],
+                  key=lambda i: (0 if i.filename == "classes.dex" else int(re.search(r"(\d+)", i.filename).group(1))))
               print(f"DEX FILES: {len(dex_entries)}")
+              dex_json = []
               for item in dex_entries:
                   with apk.open(item) as stream:
                       header = stream.read(112)
@@ -215,108 +328,461 @@ jobs:
                       }
                       count_text = ", ".join(f"{k}={v:,}" for k, v in counts.items())
                       print(f"  {item.filename}: {human_size(item.file_size)}, DEX {version}, {count_text}")
+                      dex_json.append({"name": item.filename, "size": item.file_size,
+                                       "version": version, **counts})
                   else:
                       print(f"  {item.filename}: {human_size(item.file_size)}, unrecognized DEX header")
               if not dex_entries:
                   print("  No standard classes*.dex files found.")
               print()
+              report["dex"] = {"count": len(dex_json), "files": dex_json}
 
-              native_libs = [item for item in files if item.filename.startswith("lib/") and item.filename.endswith(".so")]
+              # ---- Native libraries + ELF / ZIP alignment analysis ----
+              def elf_header_info(blob):
+                  if len(blob) < 64 or blob[:4] != b"\x7fELF":
+                      return None
+                  is64 = blob[4] == 2
+                  if is64:
+                      e_phoff = struct.unpack_from("<Q", blob, 0x20)[0]
+                      e_phentsize = struct.unpack_from("<H", blob, 0x36)[0]
+                      e_phnum = struct.unpack_from("<H", blob, 0x38)[0]
+                      ph_fmt, ph_base, align_off, align_fmt = "<IIQQQQQQ", 8, 48, "<Q"
+                  else:
+                      e_phoff = struct.unpack_from("<I", blob, 0x1C)[0]
+                      e_phentsize = struct.unpack_from("<H", blob, 0x2A)[0]
+                      e_phnum = struct.unpack_from("<H", blob, 0x2C)[0]
+                      ph_fmt, ph_base, align_off, align_fmt = "<IIIIIIII", 4, 28, "<I"
+                  loads = []
+                  for idx in range(min(e_phnum, 64)):
+                      off = e_phoff + idx * e_phentsize
+                      if off + e_phentsize > len(blob):
+                          break
+                      p_type = struct.unpack_from("<I", blob, off)[0]
+                      if p_type == 1:  # PT_LOAD
+                          p_align = struct.unpack_from(align_fmt, blob, off + align_off)[0]
+                          p_offset = struct.unpack_from(("<Q" if is64 else "<I"), blob, off + ph_base)[0]
+                          p_vaddr = struct.unpack_from(("<Q" if is64 else "<I"), blob, off + ph_base + (8 if is64 else 4))[0]
+                          loads.append((p_align, p_offset, p_vaddr))
+                  return {"is64": is64, "loads": loads}
+
+              native_libs = [i for i in files if i.filename.startswith("lib/") and i.filename.endswith(".so")]
               print(f"NATIVE LIBRARIES (.so): {len(native_libs)}")
               by_abi = collections.defaultdict(list)
               for item in native_libs:
                   parts = item.filename.split("/")
                   abi = parts[1] if len(parts) > 2 else "unknown"
                   by_abi[abi].append(item)
+
+              alignment_report = []
+              native_json = {}
               for abi, entries in sorted(by_abi.items()):
-                  total = sum(entry.file_size for entry in entries)
+                  total = sum(e.file_size for e in entries)
                   print(f"  {abi}: {len(entries)} libraries, {human_size(total)}")
+                  abi_libs = []
                   for entry in sorted(entries, key=lambda x: x.file_size, reverse=True)[:12]:
                       print(f"    {entry.filename} ({human_size(entry.file_size)})")
-              if not native_libs:
-                  print("  No .so files found.")
+                  for entry in entries:
+                      with apk.open(entry) as fh:
+                          blob = fh.read()
+                      elf = elf_header_info(blob)
+                      lib_align = {"name": entry.filename, "size": entry.file_size}
+                      if elf is not None:
+                          aligns = [a for (a, o, v) in elf["loads"]] or [0]
+                          min_align = min(aligns)
+                          offsets_ok = all(o % max(a, 1) == 0 for (a, o, v) in elf["loads"]) and \
+                                      all(v % max(a, 1) == 0 for (a, o, v) in elf["loads"])
+                          elf_16k = min_align >= 16384 and offsets_ok
+                          lib_align.update({"elf_min_load_align": min_align,
+                                            "elf_16k_compatible": elf_16k,
+                                            "elf_offsets_aligned": offsets_ok})
+                      if entry.compress_type == zipfile.ZIP_STORED:
+                          # compute data offset from the local file header
+                          data_offset = None
+                          try:
+                              with open(apk_path, "rb") as f:
+                                  f.seek(entry.header_offset)
+                                  lfh = f.read(30)
+                                  if len(lfh) == 30 and lfh[:4] == b"PK\x03\x04":
+                                      name_len, extra_len = struct.unpack_from("<HH", lfh, 26)
+                                      data_offset = entry.header_offset + 30 + name_len + extra_len
+                          except Exception:
+                              data_offset = None
+                          if data_offset is not None:
+                              zip_16k = data_offset % 16384 == 0
+                              lib_align.update({"zip_stored": True,
+                                                "zip_data_offset": data_offset,
+                                                "zip_16k_aligned": zip_16k})
+                      else:
+                          lib_align.update({"zip_stored": False})
+                      if not lib_align.get("elf_16k_compatible", True) or not lib_align.get("zip_16k_aligned", True):
+                          alignment_report.append(entry.filename)
+                      abi_libs.append(lib_align)
+                  native_json[abi] = {"count": len(entries), "total_size": total, "libs": abi_libs}
+
+              all_16k = not alignment_report
               print()
+              print("16 KB PAGE ALIGNMENT CHECK (Android 15+ requirement)")
+              print(f"  All native libraries 16 KB compatible: {all_16k}")
+              if alignment_report:
+                  for lib in alignment_report:
+                      print(f"  NON-COMPLIANT: {lib}")
+              print()
+              report["native"] = native_json
+              report["alignment_16k_all_ok"] = all_16k
+              report["alignment_16k_offenders"] = alignment_report
 
               print("LARGEST APK ENTRIES (top 30)")
               for item in sorted(files, key=lambda x: x.file_size, reverse=True)[:30]:
                   print(f"  {human_size(item.file_size):>10}  {item.filename}")
               print()
 
-              package_text = ""
-              package_file = os.path.join(report_dir, "dex-packages-defined.txt")
-              if os.path.exists(package_file):
-                  with open(package_file, encoding="utf-8", errors="replace") as stream:
-                      package_text = stream.read().lower()
-
-              lower_names = [name.lower() for name in names]
-              checks = [
-                  ("Flutter", any("flutter_assets/" in n for n in lower_names) or any(n.endswith("libflutter.so") for n in lower_names)),
-                  ("Unity", any(n.endswith("libunity.so") for n in lower_names) or any("assets/bin/data/" in n for n in lower_names)),
-                  ("Unity IL2CPP", any(n.endswith("libil2cpp.so") for n in lower_names) or any("global-metadata.dat" in n for n in lower_names)),
-                  ("Unreal Engine", any("libunreal.so" in n for n in lower_names) or any(n.endswith(".pak") for n in lower_names)),
-                  ("React Native / Hermes", any(n.endswith("libhermes.so") for n in lower_names) or any("index.android.bundle" in n for n in lower_names) or "com.facebook.react" in package_text),
-                  ("Cordova", any("cordova.js" in n for n in lower_names) or any("assets/www/" in n for n in lower_names)),
-                  ("Kotlin", "kotlin." in package_text or "kotlin/" in " ".join(lower_names)),
-                  ("Kotlin coroutines", "kotlinx.coroutines" in package_text),
-                  ("AndroidX", "androidx." in package_text),
-                  ("Jetpack Compose", "androidx.compose" in package_text),
-                  ("Firebase", "com.google.firebase" in package_text),
-                  ("OkHttp", "okhttp3." in package_text),
-                  ("Retrofit", "retrofit2." in package_text),
-                  ("Google Mobile Ads", "com.google.android.gms.ads" in package_text),
-                  ("AppLovin", "com.applovin" in package_text),
-              ]
-              print("FRAMEWORK / SDK INDICATORS")
-              detected = [label for label, found in checks if found]
-              if detected:
-                  for label in detected:
-                      print(f"  Possible indicator: {label}")
-              else:
-                  print("  No listed framework indicators detected by filename/package scan.")
-              print("  Note: these are clues from names, not definitive identification.")
+              # ---- Assets inventory ----
+              asset_dirs = collections.Counter(
+                  (i.filename.split("/")[1] if i.filename.count("/") >= 2 else "[root]")
+                  for i in files if i.filename.startswith("assets/"))
+              print("ASSETS INVENTORY (first level under assets/)")
+              for key, value in asset_dirs.most_common(20):
+                  print(f"  {key}: {value}")
               print()
+              report["assets_top_dirs"] = dict(asset_dirs.most_common(20))
 
-              class_names = []
-              for line in package_text.splitlines():
-                  parts = line.split()
-                  if len(parts) >= 6 and parts[0] == "c":
-                      class_names.append(parts[-1])
-              if class_names:
-                  short_classes = sum(1 for name in class_names if len(name.rsplit(".", 1)[-1]) <= 2)
-                  ratio = short_classes / len(class_names) * 100
-                  print("OBFUSCATION HEURISTIC")
-                  print(f"  Parsed defined class entries: {len(class_names)}")
-                  print(f"  Classes with simple names of 1-2 characters: {short_classes} ({ratio:.1f}%)")
-                  print("  This is only a rough indicator; generated and library classes can affect it.")
-                  print()
+              # ---- Flutter detection ----
+              flutter_libs = [i for i in native_libs
+                              if os.path.basename(i.filename) in ("libapp.so", "libflutter.so")]
+              dart_version = None
+              engine_hint = None
+              for item in flutter_libs:
+                  if os.path.basename(item.filename) != "libflutter.so":
+                      continue
+                  with apk.open(item) as fh:
+                      blob = fh.read()
+                  m = re.search(rb"Dart VM version: ([0-9][^\x00\r\n]{0,80})", blob)
+                  if m:
+                      dart_version = m.group(1).decode("ascii", errors="replace").strip()
+                  if not dart_version:
+                      m = re.search(rb"([0-9]+\.[0-9]+\.[0-9]+) \(stable\) \([^\x00\r\n]{0,80}\) on \"[a-z0-9_]+\"", blob)
+                      if m:
+                          dart_version = m.group(1).decode("ascii", errors="replace")
+                          if not engine_hint:
+                              engine_hint = m.group(0).decode("ascii", errors="replace")
+                  m2 = re.search(rb"flutter/engine@([0-9a-f]{6,40})", blob)
+                  if m2:
+                      engine_hint = m2.group(1).decode("ascii", errors="replace")
+                  break
+              flutter_detected = bool(flutter_libs) or any("flutter_assets/" in n for n in lower_names)
+              print("FLUTTER / DART ANALYSIS")
+              print(f"  Flutter app: {flutter_detected}")
+              if dart_version:
+                  print(f"  Dart VM version: {dart_version}")
+              if engine_hint:
+                  print(f"  Engine string: {engine_hint}")
+              for item in flutter_libs:
+                  print(f"  {item.filename}: {human_size(item.file_size)}")
+              print("  Note: for full Dart AOT reverse engineering run the 'Blutter Dart Analysis' workflow.")
+              print()
+              report["flutter"] = {"detected": flutter_detected,
+                                  "dart_version": dart_version,
+                                  "engine_commit": engine_hint,
+                                  "aot_libs": [i.filename for i in flutter_libs]}
 
+          # ---- Framework / SDK indicators ----
+          package_text = ""
+          package_file = os.path.join(report_dir, "dex-packages-defined.txt")
+          if os.path.exists(package_file):
+              with open(package_file, encoding="utf-8", errors="replace") as stream:
+                  package_text = stream.read().lower()
+          joined_lower = " ".join(lower_names)
+          indicators = [
+              ("Flutter", any("flutter_assets/" in n for n in lower_names)
+                        or any(n.endswith("libflutter.so") for n in lower_names)),
+              ("Unity", any(n.endswith("libunity.so") for n in lower_names)),
+              ("Unity IL2CPP", any(n.endswith("libil2cpp.so") for n in lower_names)
+                             or any("global-metadata.dat" in n for n in lower_names)),
+              ("Unreal Engine", any("libunreal.so" in n for n in lower_names) or any(n.endswith(".pak") for n in lower_names)),
+              ("React Native / Hermes", any(n.endswith("libhermes.so") for n in lower_names)
+                                      or any("index.android.bundle" in n for n in lower_names)),
+              ("Cordova / WebView shell", any("assets/www/" in n for n in lower_names)),
+              ("Kotlin", "kotlin." in package_text),
+              ("Kotlin coroutines", "kotlinx.coroutines" in package_text),
+              ("AndroidX", "androidx." in package_text),
+              ("Jetpack Compose", "androidx.compose" in package_text),
+              ("Google Play Services", "com.google.android.gms" in package_text),
+              ("Firebase", "com.google.firebase" in package_text),
+              ("Google Mobile Ads", "com.google.android.gms.ads" in package_text),
+              ("OkHttp", "okhttp3." in package_text),
+              ("Retrofit", "retrofit2." in package_text),
+              ("Gson", "com.google.gson" in package_text),
+              ("Glide", "com.bumptech.glide" in package_text),
+              ("WeChat OpenSDK (com.tencent.mm.opensdk)", "com.tencent.mm.opensdk" in package_text or "wxapi" in package_text),
+              ("Tencent QQ SSO (com.tencent.tauth)", "com.tencent.tauth" in package_text),
+              ("Tencent Bugly", "com.tencent.bugly" in package_text),
+              ("Tencent IMSDK", "com.tencent.imsdk" in package_text),
+              ("Alibaba (anetwork/anet/ut)", "com.alibaba" in package_text or "anetwork." in package_text or "ut.device" in package_text),
+              ("Aliyun player", "com.aliyun." in package_text),
+              ("Umeng analytics", "com.umeng" in package_text),
+              ("Bytedance / Pangle", "com.bytedance" in package_text or "com.ss.android" in package_text),
+              ("AppLovin", "com.applovin" in package_text),
+              ("JPush", "cn.jpush" in package_text),
+              ("Getui push", "com.getui" in package_text),
+              ("Fastjson", "com.alibaba.fastjson" in package_text),
+              ("Zxing QR", "com.google.zxing" in package_text),
+          ]
+          print("FRAMEWORK / SDK INDICATORS")
+          detected = [label for label, found in indicators if found]
+          for label in detected:
+              print(f"  Detected indicator: {label}")
+          if not detected:
+              print("  No listed framework indicators detected.")
+          print("  Note: heuristic, based on package names and file layout.")
+          print()
+          report["sdk_indicators"] = detected
+
+          # ---- Obfuscation heuristic ----
+          class_names = []
+          for line in package_text.splitlines():
+              parts = line.split()
+              if len(parts) >= 6 and parts[0] == "c":
+                  class_names.append(parts[-1])
+          if class_names:
+              short_classes = sum(1 for n in class_names if len(n.rsplit(".", 1)[-1]) <= 2)
+              ratio = short_classes / len(class_names) * 100
+              print("OBFUSCATION HEURISTIC")
+              print(f"  Parsed defined class entries: {len(class_names)}")
+              print(f"  Classes with simple names of 1-2 characters: {short_classes} ({ratio:.1f}%)")
+              print("  Rough indicator only; generated and library classes affect it.")
+              print()
+              report["obfuscation"] = {"defined_classes": len(class_names),
+                                       "short_names": short_classes,
+                                       "short_ratio_pct": round(ratio, 2)}
+
+          # ---- Manifest component summary + security posture ----
           manifest_path = os.path.join(report_dir, "manifest.xml")
           if os.path.exists(manifest_path) and os.path.getsize(manifest_path) > 0:
               print("MANIFEST COMPONENT SUMMARY")
+              security = {"exported_components": []}
               try:
                   root = ET.parse(manifest_path).getroot()
-                  print(f"  Package: {root.get('package', '(not present)')}")
+                  pkg = root.get("package", "(not present)")
+                  app_el = root.find("application")
+                  version_name = root.get(android_ns + "versionName", "unknown")
+                  version_code = root.get(android_ns + "versionCode", "unknown")
+                  print(f"  Package: {pkg}")
+                  print(f"  Version name: {version_name} (filename version: {version_from_filename})")
+                  print(f"  Version code: {version_code}")
+                  report["package"] = {"id": pkg, "version_name": version_name,
+                                       "version_code": version_code,
+                                       "filename_version": version_from_filename}
+                  uses_sdk = root.find("uses-sdk")
+                  if uses_sdk is not None:
+                      min_sdk = uses_sdk.get(android_ns + "minSdkVersion", "unknown")
+                      target_sdk = uses_sdk.get(android_ns + "targetSdkVersion", "unknown")
+                      print(f"  Min SDK: {min_sdk} / Target SDK: {target_sdk}")
+                      report["package"].update({"min_sdk": min_sdk, "target_sdk": target_sdk})
+                  if app_el is not None:
+                      flags = {
+                          "debuggable": app_el.get(android_ns + "debuggable", "false"),
+                          "allowBackup": app_el.get(android_ns + "allowBackup", "true"),
+                          "usesCleartextTraffic": app_el.get(android_ns + "usesCleartextTraffic", "false"),
+                          "networkSecurityConfig": app_el.get(android_ns + "networkSecurityConfig"),
+                          "extractNativeLibs": app_el.get(android_ns + "extractNativeLibs"),
+                      }
+                      security["application_flags"] = flags
+                      print("  Application flags: " + ", ".join(f"{k}={v}" for k, v in flags.items()))
                   for tag in ("activity", "activity-alias", "service", "receiver", "provider"):
                       elements = root.findall(f"./application/{tag}")
                       print(f"  {tag}: {len(elements)}")
-                      for element in elements[:40]:
+                      exported_count = 0
+                      for element in elements:
                           name = element.get(android_ns + "name", "(unnamed)")
-                          exported = element.get(android_ns + "exported", "implicit/not specified")
-                          print(f"    {name} | exported={exported}")
-                          if tag == "activity" and len(elements) > 40:
-                              continue
-                  print(f"  Application label attribute: {root.find('application').get(android_ns + 'label', '(not present)') if root.find('application') is not None else '(application tag missing)'}")
+                          exported = element.get(android_ns + "exported")
+                          has_filter = len(element.findall(".//intent-filter")) > 0
+                          perm = element.get(android_ns + "permission")
+                          if exported == "true" or (exported is None and has_filter):
+                              exported_count += 1
+                              if len(security["exported_components"]) < 60:
+                                  security["exported_components"].append(
+                                      {"type": tag, "name": name, "exported": exported,
+                                       "intent_filter": has_filter, "permission": perm})
+                      print(f"    exported/implied-exported: {exported_count}")
+                  report["manifest"] = security
+                  print()
+                  print("SECURITY POSTURE (from manifest)")
+                  if security["exported_components"]:
+                      print(f"  Exported components: {len(security['exported_components'])}")
+                      unprotected = [c for c in security["exported_components"] if not c["permission"]]
+                      print(f"  Exported without a permission: {len(unprotected)}")
+                      for comp in unprotected[:20]:
+                          print(f"    {comp['type']}: {comp['name']}")
+                  if security.get("application_flags"):
+                      flags = security["application_flags"]
+                      for key in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+                          if flags.get(key) == "true":
+                              print(f"  WARNING: android:{key} is enabled")
+                  print()
               except Exception as exc:
                   print(f"  Could not parse decoded manifest XML: {exc}")
+
+          # ---- Signing summary ----
+          signing = {"schemes": []}
+          sig_path = os.path.join(report_dir, "signature.txt")
+          if os.path.exists(sig_path):
+              with open(sig_path, encoding="utf-8", errors="replace") as fh:
+                  sig_text = fh.read()
+              for scheme, marker in (("v1/JAR", "Verified using v1 scheme"),
+                                     ("v2/APK Signature", "Verified using v2 scheme"),
+                                     ("v3/APK Signature v3", "Verified using v3 scheme"),
+                                     ("v3.1/APK Signature v3.1", "Verified using v3.1 scheme"),
+                                     ("v4", "Verified using v4 scheme")):
+                  if marker + ": (true)" in sig_text:
+                      signing["schemes"].append(scheme)
+              signer_m = re.search(r"Signer #1 certificate DN:\s*(.+)", sig_text)
+              if signer_m:
+                  signing["signer_dn"] = signer_m.group(1).strip()
+              sha_m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-f]+)", sig_text)
+              if sha_m:
+                  signing["cert_sha256"] = sha_m.group(1)
+          if signing["schemes"]:
+              print("SIGNING")
+              print("  Verified schemes: " + ", ".join(signing["schemes"]))
+              if signing.get("signer_dn"):
+                  print(f"  Signer DN: {signing['signer_dn']}")
+              if signing.get("cert_sha256"):
+                  print(f"  Cert SHA-256: {signing['cert_sha256']}")
               print()
+          report["signing"] = signing
+
+          with open(os.path.join(report_dir, "apk-report.json"), "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2, ensure_ascii=False)
 
           print("RECONNAISSANCE LIMITS")
-          print("  This report inspects APK metadata, the decoded manifest, DEX tables, filenames, and native-library layout.")
-          print("  It does not execute the APK and does not reconstruct application source code.")
-          print("  Framework indicators and obfuscation estimates are heuristic, not proof.")
+          print("  Metadata/structure analysis only; no code execution, no source reconstruction.")
+          print("  Use the full-decompile workflow for Java/smali output and blutter for Dart.")
           PY
 
           cat report/apk-inventory.txt
+
+      - name: Native library ELF detail scan
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          mkdir -p report/native-libs
+          WORK="$RUNNER_TEMP/native-scan"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          unzip -q "$APK_PATH" 'lib/*' -d "$WORK" 2>/dev/null || true
+
+          KNOWN_PACKERS='libjiagu|libDexHelper|libexecmain|libsecexe|libsecmain|libchaosvmp|libddog|libnqshield|libtup|libshell|libNESec'
+
+          {
+            echo "NATIVE LIBRARY ELF DETAIL SCAN"
+            echo "=============================="
+          } > report/native-libs-inventory.txt
+
+          FOUND=0
+          while IFS= read -r -d '' LIB; do
+            FOUND=$((FOUND+1))
+            REL="${LIB#"$WORK"/}"
+            SAFE="$(echo "$REL" | tr '/' '_')"
+            OUT="report/native-libs/${SAFE}.txt"
+            {
+              echo "===== $REL ====="
+              file -b "$LIB"
+              if command -v readelf >/dev/null 2>&1; then
+                echo "--- readelf -h (header) ---"
+                readelf -h "$LIB" 2>/dev/null | grep -E 'Class:|Data:|Type:|Machine:|Entry point' || true
+                echo "--- readelf -d (dynamic) ---"
+                readelf -d "$LIB" 2>/dev/null | grep -E 'NEEDED|SONAME|RPATH|RUNPATH|FLAGS' || true
+                echo "--- readelf -l (program headers / alignment) ---"
+                readelf -lW "$LIB" 2>/dev/null | grep -E 'LOAD|Type:|Align' || true
+              fi
+              if command -v nm >/dev/null 2>&1; then
+                DYNSYM="$(nm -D --defined-only "$LIB" 2>/dev/null | wc -l)"
+                echo "Exported dynamic symbols: $DYNSYM"
+                nm -D --defined-only "$LIB" 2>/dev/null | awk '{print $NF}' | head -40
+              fi
+              if command -v strings >/dev/null 2>&1; then
+                UPX_HITS="$(strings -a "$LIB" | grep -c 'UPX!' || true)"
+                echo "UPX markers: $UPX_HITS"
+              fi
+            } > "$OUT" 2>&1
+            {
+              echo "$REL: $(file -b "$LIB" | cut -c1-80) | dynsyms=$(nm -D --defined-only "$LIB" 2>/dev/null | wc -l)"
+            } >> report/native-libs-inventory.txt
+          done < <(find "$WORK" -type f -name '*.so' -print0 2>/dev/null)
+
+          {
+            echo ""
+            echo "Total .so scanned: $FOUND"
+            echo ""
+            echo "PACKER / PROTECTION HINTS"
+            if find "$WORK" -type f | grep -qiE "$KNOWN_PACKERS"; then
+              find "$WORK" -type f | grep -iE "$KNOWN_PACKERS"
+            else
+              echo "  No known packer library names detected."
+            fi
+            echo ""
+            echo "Non-standard or suspicious library names (heuristic):"
+            find "$WORK" -type f -name '*.so' -printf '%f\n' 2>/dev/null | sort -u \
+              | grep -viE '^(libflutter|libapp|libc\+\+|libc\+\+_shared|liblog|libandroid|libEGL|libGLESv|libjnigraphics|libopenjdk|libwebview|libchromium|libcrypto|libssl|libz|libm|libc)\.' || echo "  (none)"
+          } >> report/native-libs-inventory.txt
+
+          cat report/native-libs-inventory.txt
+
+      - name: Harvest URLs and endpoints from DEX and resources
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          mkdir -p report
+          python3 - "$APK_PATH" > report/url-harvest.txt <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          url_re = re.compile(rb"https?://[\x21-\x7e]{6,160}")
+          urls = {}
+
+          with zipfile.ZipFile(apk_path) as apk:
+              interesting = [i for i in apk.infolist()
+                            if not i.is_dir() and (
+                                re.fullmatch(r"classes(?:\d+)?\.dex", i.filename)
+                                or i.filename == "resources.arsc"
+                                or (i.filename.startswith("assets/") and i.file_size < 2_000_000))]
+              for item in interesting:
+                  try:
+                      with apk.open(item) as fh:
+                          blob = fh.read()
+                  except Exception:
+                      continue
+                  for m in url_re.finditer(blob):
+                      raw = m.group(0)
+                      try:
+                          url = raw.decode("ascii")
+                      except Exception:
+                          continue
+                      url = url.rstrip("\"'`<>])},.")
+                      if url not in urls:
+                          urls[url] = item.filename
+
+          def sort_key(u):
+              score = 0
+              lowered = u.lower()
+              if "3a" in lowered or "sayx" in lowered or "3ayx" in lowered:
+                  score -= 2
+              if u.startswith("https://"):
+                  score -= 1
+              return (score, u)
+
+          ordered = sorted(urls.items(), key=lambda kv: sort_key(kv[0]))
+          print(f"URL HARVEST (unique URLs found: {len(ordered)}, capped at 500)")
+          print("====================================================")
+          for url, src in ordered[:500]:
+              print(f"{url}")
+              print(f"    source: {src}")
+          PY
+
+          wc -l report/url-harvest.txt
 
       - name: Create quick summary
         if: always()
@@ -348,6 +814,12 @@ jobs:
             echo
             echo "## Signature"
             cat report/signature.txt 2>/dev/null || true
+            echo
+            echo "## Native library scan"
+            cat report/native-libs-inventory.txt 2>/dev/null || true
+            echo
+            echo "## URL harvest (head)"
+            head -n 60 report/url-harvest.txt 2>/dev/null || true
           } > report/README-SUMMARY.md
 
           if [ -f report/README-SUMMARY.md ]; then
@@ -356,9 +828,9 @@ jobs:
 
       - name: Upload APK reconnaissance report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: 3a-cloud-gaming-update-apk-reconnaissance
+          name: apk-reconnaissance-${{ env.ARTIFACT_VERSION }}
           path: report/
           retention-days: 14
           if-no-files-found: error
