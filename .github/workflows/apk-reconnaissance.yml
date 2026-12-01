@@ -698,7 +698,7 @@ jobs:
               if command -v nm >/dev/null 2>&1; then
                 DYNSYM="$(nm -D --defined-only "$LIB" 2>/dev/null | wc -l)"
                 echo "Exported dynamic symbols: $DYNSYM"
-                nm -D --defined-only "$LIB" 2>/dev/null | awk '{print $NF}' | head -40
+                nm -D --defined-only "$LIB" 2>/dev/null | awk 'NR<=40 {print $NF}'
               fi
               if command -v strings >/dev/null 2>&1; then
                 UPX_HITS="$(strings -a "$LIB" | grep -c 'UPX!' || true)"
@@ -710,13 +710,17 @@ jobs:
             } >> report/native-libs-inventory.txt
           done < <(find "$WORK" -type f -name '*.so' -print0 2>/dev/null)
 
+          # NOTE: GH Actions default bash runs with -e -o pipefail, so every
+          # command in a pipeline must read its full input (no early-closing
+          # pipes like `head` or `grep -q`, which SIGPIPE the producer).
+          LIB_LIST="$(find "$WORK" -type f 2>/dev/null)"
           {
             echo ""
             echo "Total .so scanned: $FOUND"
             echo ""
             echo "PACKER / PROTECTION HINTS"
-            if find "$WORK" -type f | grep -qiE "$KNOWN_PACKERS"; then
-              find "$WORK" -type f | grep -iE "$KNOWN_PACKERS"
+            if grep -qiE "$KNOWN_PACKERS" <<<"$LIB_LIST"; then
+              grep -iE "$KNOWN_PACKERS" <<<"$LIB_LIST"
             else
               echo "  No known packer library names detected."
             fi
