@@ -12,9 +12,7 @@ jobs:
     timeout-minutes: 360
 
     env:
-      APK_PATH: "apk-repo/3A CLOUD GAMING UPDATE.apk"
-      OUTPUT_DIR: "decompile-output"
-      EXPECTED_SHA256: "e06059bfd2238173f118ad1f54902ba45ef92031d5101b61b45d2486fb0955cb"
+      OUTPUT_DIR: decompile-output
       JADX_VERSION: "1.5.6"
       APKTOOL_VERSION: "3.0.3"
 
@@ -37,50 +35,124 @@ jobs:
           path: apk-repo
           lfs: true
 
-      - name: Verify APK, checksum and DEX layout
+      - name: Find the newest 3A CLOUD UPDATE APK
+        id: select-apk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$OUTPUT_DIR/reports"
+
+          # Prefer files named like "3A CLOUD UPDATE_2.7.37.apk". If the
+          # repository later changes its naming, fall back to the newest
+          # versioned APK anywhere in the checked-out repository.
+          python3 - <<'PY' > "$RUNNER_TEMP/apk-selection.txt"
+          import re
+          import sys
+          from pathlib import Path
+
+          repo = Path("apk-repo")
+          all_apks = [
+              p for p in repo.rglob("*")
+              if p.is_file() and p.suffix.lower() == ".apk" and ".git" not in p.parts
+          ]
+
+          preferred = [
+              p for p in all_apks
+              if re.match(r"^3A[\s_-]*CLOUD[\s_-]*UPDATE", p.stem, re.IGNORECASE)
+          ]
+          candidates = preferred or all_apks
+
+          if not candidates:
+              print("::error::No APK files were found in the checked-out repository.", file=sys.stderr)
+              sys.exit(1)
+
+          version_pattern = re.compile(r"(?<!\d)(\d+(?:\.\d+)+)(?!\d)")
+
+          def sort_key(path):
+              match = version_pattern.search(path.stem)
+              version = tuple(int(part) for part in match.group(1).split(".")) if match else ()
+              return (version, path.stat().st_mtime_ns, path.name.casefold())
+
+          selected = max(candidates, key=sort_key)
+          match = version_pattern.search(selected.stem)
+          version_label = match.group(1) if match else "not present in filename"
+
+          # The selected path and filename are tab-separated for the shell.
+          print(f"{selected.as_posix()}\t{selected.name}\t{version_label}")
+          print(f"Found {len(all_apks)} APK(s); using: {selected}", file=sys.stderr)
+          PY
+
+          IFS=$'\t' read -r APK_PATH APK_FILE APK_VERSION_FROM_FILENAME < "$RUNNER_TEMP/apk-selection.txt"
+
+          if [[ -z "${APK_PATH:-}" || -z "${APK_FILE:-}" ]]; then
+            echo "::error::Could not determine the APK path from the repository."
+            exit 1
+          fi
+
+          {
+            echo "APK_PATH=$APK_PATH"
+            echo "APK_FILE=$APK_FILE"
+            echo "APK_VERSION_FROM_FILENAME=$APK_VERSION_FROM_FILENAME"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "Selected APK: $APK_PATH"
+            echo "Filename: $APK_FILE"
+            echo "Filename version: $APK_VERSION_FROM_FILENAME"
+          } | tee "$OUTPUT_DIR/reports/apk-selection.txt"
+
+      - name: Verify selected APK and discover its DEX layout
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$OUTPUT_DIR/reports" "$OUTPUT_DIR/original-dex"
 
-          if [ ! -f "$APK_PATH" ]; then
-            echo "::error::APK not found at: $APK_PATH"
+          if [[ ! -f "$APK_PATH" ]]; then
+            echo "::error::APK not found at selected path: $APK_PATH"
             exit 1
           fi
 
-          if head -n 1 "$APK_PATH" | grep -qF 'version https://git-lfs.github.com/spec/v1'; then
-            echo "::error::Git LFS pointer found instead of the APK binary."
+          if head -c 256 "$APK_PATH" | grep -qF 'version https://git-lfs.github.com/spec/v1'; then
+            echo "::error::Git LFS pointer found instead of the APK binary. Check that LFS download completed."
             exit 1
           fi
 
+          APK_SIZE="$(stat -c '%s' "$APK_PATH")"
+          if [[ "$APK_SIZE" -lt 1024 ]]; then
+            echo "::error::The selected APK is unexpectedly small ($APK_SIZE bytes)."
+            exit 1
+          fi
+
+          echo "Selected APK file information:"
+          file "$APK_PATH"
           ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
           echo "APK SHA-256: $ACTUAL_SHA256"
 
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::APK checksum differs from the inspected APK. Re-run reconnaissance before using this workflow."
-            echo "Expected: $EXPECTED_SHA256"
-            echo "Actual:   $ACTUAL_SHA256"
-            exit 1
-          fi
-
-          DEX_COUNT="$(unzip -Z1 "$APK_PATH" | grep -Ec '^classes([0-9]+)?\.dex$' || true)"
-          echo "DEX files found: $DEX_COUNT"
-
-          if [ "$DEX_COUNT" -ne 10 ]; then
-            echo "::error::Expected 10 DEX files from reconnaissance, found $DEX_COUNT."
-            exit 1
-          fi
-
+          # Do not pin a checksum or DEX count: the repository's APK can change.
+          # Record the real values for this exact downloaded APK instead.
           unzip -tq "$APK_PATH" >/dev/null
+          DEX_LIST="$(unzip -Z1 "$APK_PATH" | grep -E '^classes([0-9]+)?\.dex$' || true)"
+          DEX_COUNT="$(printf '%s\n' "$DEX_LIST" | awk 'NF {n++} END {print n+0}')"
+
+          echo "DEX files found: $DEX_COUNT"
+          if [[ "$DEX_COUNT" -lt 1 ]] || ! printf '%s\n' "$DEX_LIST" | grep -qx 'classes.dex'; then
+            echo "::error::The selected APK is not a valid standard Android APK: classes.dex was not found."
+            exit 1
+          fi
+
           unzip -j "$APK_PATH" 'classes*.dex' -d "$OUTPUT_DIR/original-dex" >/dev/null
 
           {
             echo "APK: $APK_PATH"
-            echo "Package: com.sayx.sagame"
-            echo "Version: 2.7.32 (version code 160749)"
-            echo "APK size bytes: $(stat -c '%s' "$APK_PATH")"
+            echo "Filename: $APK_FILE"
+            echo "Version inferred from filename: $APK_VERSION_FROM_FILENAME"
+            echo "Package/version: extracted from the decoded AndroidManifest.xml; see apk-metadata.txt"
+            echo "APK size bytes: $APK_SIZE"
             echo "SHA-256: $ACTUAL_SHA256"
             echo "DEX count: $DEX_COUNT"
+            echo "DEX entries:"
+            printf '%s\n' "$DEX_LIST"
             echo "ZIP integrity: passed"
           } | tee "$OUTPUT_DIR/reports/input-verification.txt"
 
@@ -105,11 +177,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           APKTOOL_URL="https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
           curl -fL --retry 3 --retry-delay 2 -o apktool.jar "$APKTOOL_URL"
-
-          # Verify the official Apktool 3.0.3 release artifact.
           echo "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423  apktool.jar" | sha256sum -c -
           java -jar apktool.jar --version | tee "$OUTPUT_DIR/reports/apktool-version.txt"
 
@@ -120,9 +189,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$OUTPUT_DIR/jadx-java"
-
           THREADS="$(nproc)"
-          if [ "$THREADS" -gt 6 ]; then THREADS=6; fi
+          if [[ "$THREADS" -gt 6 ]]; then THREADS=6; fi
           echo "JADX threads: $THREADS"
           echo "JADX mode: auto"
           echo "Kotlin lambda inlining: disabled (less aggressive reconstruction)"
@@ -146,7 +214,6 @@ jobs:
           JAVA_COUNT="$(find "$OUTPUT_DIR/jadx-java" -type f -name '*.java' | wc -l)"
           ERROR_LINES="$(grep -c '^ERROR -' "$OUTPUT_DIR/reports/jadx.log" || true)"
           METHOD_ERRORS="$(grep -c '^ERROR -   Method:' "$OUTPUT_DIR/reports/jadx.log" || true)"
-
           {
             echo "JADX exit code: $JADX_EXIT"
             echo "Java files generated: $JAVA_COUNT"
@@ -155,9 +222,8 @@ jobs:
           } | tee "$OUTPUT_DIR/reports/jadx-summary.txt"
 
           echo "$JADX_EXIT" > "$OUTPUT_DIR/reports/jadx-exit-code.txt"
-
-          if [ "$JADX_EXIT" -ne 0 ]; then
-            echo "::warning::JADX reported decompilation errors. Its generated Java files and log will still be retained."
+          if [[ "$JADX_EXIT" -ne 0 ]]; then
+            echo "::warning::JADX reported decompilation errors. Generated Java files and the log will still be retained."
           fi
 
       - name: Decode APK to smali, manifest, resources and assets with Apktool
@@ -178,7 +244,6 @@ jobs:
 
           SMALI_COUNT="$(find "$OUTPUT_DIR/apktool" -type f -name '*.smali' 2>/dev/null | wc -l)"
           RESOURCE_COUNT="$(find "$OUTPUT_DIR/apktool/res" -type f 2>/dev/null | wc -l)"
-
           {
             echo "Apktool exit code: $APKTOOL_EXIT"
             echo "Smali files generated: $SMALI_COUNT"
@@ -186,10 +251,46 @@ jobs:
           } | tee "$OUTPUT_DIR/reports/apktool-summary.txt"
 
           echo "$APKTOOL_EXIT" > "$OUTPUT_DIR/reports/apktool-exit-code.txt"
-
-          if [ "$APKTOOL_EXIT" -ne 0 ]; then
+          if [[ "$APKTOOL_EXIT" -ne 0 ]]; then
             echo "::warning::Apktool reported decode errors. Any partial smali/resources will be retained."
           fi
+
+      - name: Extract actual package, version and SDK metadata
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANIFEST="$OUTPUT_DIR/apktool/AndroidManifest.xml"
+          REPORT="$OUTPUT_DIR/reports/apk-metadata.txt"
+
+          if [[ ! -f "$MANIFEST" ]]; then
+            {
+              echo "AndroidManifest.xml was not produced by Apktool."
+              echo "Package/version/SDK metadata could not be extracted."
+            } | tee "$REPORT"
+            exit 0
+          fi
+
+          python3 - "$MANIFEST" > "$REPORT" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          manifest_path = sys.argv[1]
+          android = "{http://schemas.android.com/apk/res/android}"
+
+          try:
+              root = ET.parse(manifest_path).getroot()
+              uses_sdk = root.find("uses-sdk")
+              print(f"Package: {root.attrib.get('package', 'unknown')}")
+              print(f"Version name: {root.attrib.get(android + 'versionName', 'unknown')}")
+              print(f"Version code: {root.attrib.get(android + 'versionCode', 'unknown')}")
+              print(f"Minimum SDK: {uses_sdk.attrib.get(android + 'minSdkVersion', 'unknown') if uses_sdk is not None else 'unknown'}")
+              print(f"Target SDK: {uses_sdk.attrib.get(android + 'targetSdkVersion', 'unknown') if uses_sdk is not None else 'unknown'}")
+          except Exception as exc:
+              print(f"Manifest parsing failed: {exc}")
+          PY
+
+          cat "$REPORT"
 
       - name: Decompile embedded JAR libraries with JADX
         if: always()
@@ -204,7 +305,7 @@ jobs:
           JAR_COUNT=0
           JAR_FAILURES=0
 
-          if [ -d "$OUTPUT_DIR/apktool/assets" ]; then
+          if [[ -d "$OUTPUT_DIR/apktool/assets" ]]; then
             while IFS= read -r -d '' JAR_FILE; do
               JAR_COUNT=$((JAR_COUNT + 1))
               RELATIVE_PATH="${JAR_FILE#"$OUTPUT_DIR/apktool/assets/"}"
@@ -213,8 +314,8 @@ jobs:
               SAFE_NAME="${SAFE_NAME%.jar}"
               DEST="$OUTPUT_DIR/embedded-jars/$SAFE_NAME"
               mkdir -p "$DEST"
-
               echo "===== $RELATIVE_PATH =====" | tee -a "$LOG"
+
               set +e
               ./jadx/bin/jadx \
                 -d "$DEST" \
@@ -227,7 +328,7 @@ jobs:
               set -e
 
               echo "Exit code: $JAR_EXIT" | tee -a "$LOG"
-              if [ "$JAR_EXIT" -ne 0 ]; then
+              if [[ "$JAR_EXIT" -ne 0 ]]; then
                 JAR_FAILURES=$((JAR_FAILURES + 1))
               fi
             done < <(find "$OUTPUT_DIR/apktool/assets" -type f -iname '*.jar' -print0)
@@ -238,7 +339,7 @@ jobs:
             echo "JAR decompilation failures: $JAR_FAILURES"
           } | tee "$OUTPUT_DIR/reports/embedded-jars-summary.txt"
 
-      - name: Inspect Flutter payload and native libraries
+      - name: Inspect native libraries and Flutter payload
         if: always()
         shell: bash
         run: |
@@ -255,26 +356,21 @@ jobs:
             echo "Native libraries:"
             find "$APKTOOL_DIR/lib" -type f -name '*.so' -printf '%p (%s bytes)\n' 2>/dev/null | sort || true
             echo
-            echo "Flutter key files:"
-            for FILE in \
-              "$APKTOOL_DIR/lib/arm64-v8a/libapp.so" \
-              "$APKTOOL_DIR/lib/arm64-v8a/libflutter.so"; do
-              if [ -f "$FILE" ]; then
-                file "$FILE"
-                if command -v readelf >/dev/null 2>&1; then
-                  readelf -h "$FILE" | grep -E 'Class:|Data:|Type:|Machine:' || true
-                fi
-                echo
-              fi
-            done
+            echo "Flutter libapp.so files:"
+            find "$APKTOOL_DIR/lib" -type f -name 'libapp.so' -print 2>/dev/null | sort || true
           } | tee "$REPORT"
 
-          if [ -f "$APKTOOL_DIR/lib/arm64-v8a/libapp.so" ]; then
-            strings -a "$APKTOOL_DIR/lib/arm64-v8a/libapp.so" \
-              > "$OUTPUT_DIR/reports/flutter-libapp-strings.txt" || true
-          fi
+          while IFS= read -r -d '' LIBAPP_FILE; do
+            RELATIVE_PATH="${LIBAPP_FILE#"$APKTOOL_DIR/"}"
+            SAFE_NAME="${RELATIVE_PATH//\//__}"
+            file "$LIBAPP_FILE" >> "$REPORT" 2>&1 || true
+            if command -v readelf >/dev/null 2>&1; then
+              readelf -h "$LIBAPP_FILE" | grep -E 'Class:|Data:|Type:|Machine:' >> "$REPORT" || true
+            fi
+            strings -a "$LIBAPP_FILE" > "$OUTPUT_DIR/reports/${SAFE_NAME}-strings.txt" || true
+          done < <(find "$APKTOOL_DIR/lib" -type f -name 'libapp.so' -print0 2>/dev/null)
 
-      - name: Write APK-specific decompilation notes
+      - name: Write decompilation notes
         if: always()
         shell: bash
         run: |
@@ -282,29 +378,22 @@ jobs:
           cat > "$OUTPUT_DIR/README-RESULTS.md" <<'EOF'
           # 3A Cloud Gaming APK - Decompilation Output
 
-          ## APK identified during reconnaissance
-          - Package: `com.sayx.sagame`
-          - Version: `2.7.32` (version code `160749`)
-          - Minimum SDK: `24`
-          - Target SDK: `36`
-          - DEX files: `10` (DEX version `037`)
-          - Approximate defined classes reported by reconnaissance: `83,107`
-          - Native libraries: `49`, reported under `arm64-v8a`
-          - Flutter indicators: `libflutter.so`, `libapp.so`, and `assets/flutter_assets/`
-          - Kotlin and Kotlin coroutine indicators were also detected.
-          - Reconnaissance estimated that 32.7% of parsed class names have 1-2 character simple names; this is only a heuristic, not a definitive obfuscation measurement.
+          ## Input identification
+          The workflow automatically selects the highest versioned `3A CLOUD UPDATE_*.apk` found in the checked-out repository. If no filename matches that pattern, it falls back to the highest versioned APK found in the repository.
+
+          The exact selected filename, SHA-256, APK size, ZIP integrity and discovered DEX entries are recorded in `reports/input-verification.txt`. The actual package name, version name/code and SDK values are extracted from the decoded manifest and recorded in `reports/apk-metadata.txt`.
 
           ## Output folders
           - `jadx-java/`: JADX reconstructed Java source. Some methods may remain incomplete or produce errors.
-          - `apktool/`: Apktool decoded manifest/resources/assets and smali output for the DEX files.
-          - `original-dex/`: original DEX binaries copied from the inspected APK.
+          - `apktool/`: Apktool decoded manifest, resources, assets and smali output.
+          - `original-dex/`: original DEX binaries copied from the selected APK.
           - `embedded-jars/`: separate JADX attempts for JAR libraries found under APK assets.
-          - `reports/`: tool logs, exit codes, counts, Flutter/native inventory, and verification details.
+          - `reports/`: tool logs, exit codes, metadata, counts, and native/Flutter inventory.
 
           ## Important interpretation
-          JADX Java output is a reconstruction, not the original source code. Apktool smali is the lower-level fallback for classes/methods that JADX cannot reconstruct as Java.
+          JADX Java output is reconstructed source, not the original source code. Apktool smali is the lower-level fallback for classes or methods that JADX cannot reconstruct as Java.
 
-          This APK includes a Flutter native payload (`libapp.so`) and Flutter assets. The workflow preserves these files and records ELF/strings information, but it does not convert Flutter AOT machine code into original Dart source. Native `.so` libraries likewise remain binaries in this archive.
+          Native libraries are retained as binaries. If the APK contains Flutter AOT files such as `libapp.so`, this workflow records their inventory and extracts printable strings, but it does not convert Flutter AOT machine code into the original Dart source. Other native `.so` libraries likewise remain binaries in this archive.
 
           No APK code is executed by this workflow.
           EOF
@@ -318,14 +407,13 @@ jobs:
 
           JAVA_COUNT="$(find "$OUTPUT_DIR/jadx-java" -type f -name '*.java' 2>/dev/null | wc -l)"
           SMALI_COUNT="$(find "$OUTPUT_DIR/apktool" -type f -name '*.smali' 2>/dev/null | wc -l)"
-
           {
             echo "Java source files: $JAVA_COUNT"
             echo "Smali files: $SMALI_COUNT"
             echo "Original DEX files: $(find "$OUTPUT_DIR/original-dex" -type f -name '*.dex' 2>/dev/null | wc -l)"
           } | tee "$OUTPUT_DIR/reports/final-file-counts.txt"
 
-          if [ "$JAVA_COUNT" -eq 0 ] && [ "$SMALI_COUNT" -eq 0 ]; then
+          if [[ "$JAVA_COUNT" -eq 0 && "$SMALI_COUNT" -eq 0 ]]; then
             echo "::error::Neither JADX Java nor Apktool smali output was generated. Logs and original DEX files will still be packaged."
           fi
 
@@ -333,7 +421,7 @@ jobs:
           unzip -tq 3a-cloud-gaming-update-full-decompiled.zip >/dev/null
           ls -lh 3a-cloud-gaming-update-full-decompiled.zip
 
-          if [ "$JAVA_COUNT" -eq 0 ] && [ "$SMALI_COUNT" -eq 0 ]; then
+          if [[ "$JAVA_COUNT" -eq 0 && "$SMALI_COUNT" -eq 0 ]]; then
             exit 1
           fi
 
