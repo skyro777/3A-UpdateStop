@@ -78,64 +78,53 @@ Fixes in v2 of the patcher (`scripts/patch_apk.py`):
   device uses) over every DEX file and aborts the release if any of them
   fails to verify.
 
-## WeChat login
+## Login status (2026-12-01) - IMPORTANT
 
-Verified on-device: the **微信登录 (WeChat SSO) button fails with errCode -6**
-（微信授权失败:-6 - "Incorrect signature. Check that the signature is the
-same as that on the open platform."). This is expected and unavoidable for
-**any** re-signed APK: the WeChat client (com.tencent.mm) reads the calling
-app's signing certificate through the system PackageManager and compares
-its MD5 against the certificate registered on WeChat Open Platform for
-app id `wx6c9838146fd2cc29` - which is 3ayx's own certificate
-(MD5 `32a5bf5af1294ad89bf1d8d25306c64e`, `CN=Lucers Tu, O=3ayx`).
-The original private key exists only at the developer (深圳麟可科技),
-so no re-signed build can pass this check, and no patch inside the 3A APK
-can influence a check performed in WeChat's own process.
+**WeChat login is currently dead for EVERYONE** - official app, H5 client,
+every mod, and this build. Around 2026-11-30, 3ayx removed the WeChat
+login routes from their backend (verified on all 10 IPs of
+api-3acg.3ayx.net):
 
-### Solution: 扫码登录 (WeChat scan-to-login) - works on this build
+- `POST /3agame/resource_manage/login_by_wx` -> 404 (route removed)
+- `POST /3agame/resource_manage/get_wx_ticket` -> 404 (this is where the
+  扫码登录/QR button gets its parameters -> **the QR code never appears**)
+- `POST /3agame/resource_manage/gettoken` -> 404
 
-The app ships a second WeChat login channel that does **not** use the
-signature-checked SSO. On the login screen, tap **扫码登录** - the scan
-button in the bottom options row (next to 一键登录 and 微信登录).
+The 微信登录 (SSO) button additionally can never work on a re-signed build:
+WeChat (com.tencent.mm) checks the calling APK's certificate MD5 against
+the one registered on the WeChat Open Platform for app id
+`wx6c9838146fd2cc29` (3ayx's `CN=Lucers Tu, O=3ayx`,
+MD5 `32a5bf5af1294ad89bf1d8d25306c64e`) and rejects mismatches with
+errCode -6. The Brazilian "unlimited time" mods pass that check only
+because their author holds 3ayx's leaked private key - and even they
+cannot complete a fresh login now that `login_by_wx` is a dead route.
 
-The app then shows a WeChat QR code ("使用微信扫一扫登录APP", status
-"待授权"). This is WeChat's DiffDevOAuth scan-login: pure HTTPS against
-open.weixin.qq.com plus your own WeChat doing the authorization - the
-WeChat client never checks the calling APK's signature in this flow.
+### Solution: international phone login (+91) - v3 build
 
-Authorize it with the WeChat that owns your 3A account:
+`v2.7.32-noupdate.3` patches the app's hard-coded China-only phone login
+into an international one:
 
-- **Same phone:** WeChat -> 扫一扫 -> tap the 相册 (album) icon -> pick a
-  screenshot of the QR -> confirm. (Alternative: send the screenshot to
-  文件传输助手, open the image, long-press -> 识别二维码.)
-- **Second device:** WeChat -> 扫一扫 -> scan the QR on the screen -> confirm.
+| Dart constant | before | after |
+|---|---|---|
+| area code in `login_by_phone_V2` / `send_sms_code_v2` / `bind_mobile_by_sms_V2` | `"86"` | `"91"` |
+| `StringUtils.phoneRegExp` (shared validator) | `^1[3456789]\d{9}$` | `^[0-9]{5,13}(?:)$` |
 
-The status flips from 待授权 to authorized and the app logs into the
-**same WeChat account** - same games, VIP and saves. The received authCode
-is POSTed to the very same `login_by_wx` endpoint the SSO flow uses.
-If the QR expires (a few minutes), tap 扫码登录 again for a fresh one.
+Both backend endpoints are alive and accept `area_code:"91"` (verified
+up to the captcha step). To log in: enter your 10-digit Indian mobile
+number on the default login form, complete the Tencent slider captcha,
+enter the SMS code. No WeChat needed.
 
-### Recommended: also bind your phone number
+If 3ayx ever restores the WeChat routes, the 扫码登录 button will start
+working again **by itself** on this build (the QR flow never depended on
+the APK signature - the backend supplies the signature string).
 
-After logging in (scan login or any other way): 我的 / user center ->
-**账号绑定** -> 绑定手机/微信账号 -> bind your phone via SMS code. From
-then on, log in with 手机号 + 验证码 (the login form's default) - the
-simplest permanent option. 一键登录 (carrier one-key) also unlocks with a
-Chinese SIM.
-
-Alternatives that reach the same account: the official H5 client
-`https://play.3ayx.net` (same backend, WeChat web-login + phone binding),
-or the official latest APK from the 3A site / app stores as a one-time
-"binding vehicle" (its WeChat SSO works because it is genuinely signed).
+Full analysis: [docs/wechat-login-solution.md](docs/wechat-login-solution.md)
 
 ### WeChat Pay
 
-The direct WeChat-pay button in the recharge flow has the same signature
-dependency. Use the 扫码支付 (QR payment) option instead - display-a-QR
-flows are signature-free for the same reason as scan-login.
-
-Full analysis and step-by-step guide:
-[docs/wechat-login-solution.md](docs/wechat-login-solution.md)
+Same situation: the direct WeChat-pay button is signature-checked; the
+扫码支付 (QR payment) option is display-a-QR based and signature-free,
+but shares the backend-removal risk. Phone-based recharge is unaffected.
 
 ### How the update flow works (analysis findings)
 
