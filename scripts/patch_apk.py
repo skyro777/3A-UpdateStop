@@ -73,6 +73,24 @@ DEX_HOTFIX_URL = (
 )
 HOTFIX_DEX = "classes8.dex"
 
+# v3: international phone login (India / +91) -------------------------------
+# 3ayx removed the WeChat login endpoints from their backend around
+# 2026-11-30 (login_by_wx / get_wx_ticket / gettoken all 404 on every A
+# record of api-3acg.3ayx.net; the official 2.7.37 app and the H5 client
+# still reference them and are equally broken). The only live login channel
+# is SMS-based, but the app hard-codes the Chinese country code and a
+# CN-only phone-number regex in the Dart snapshot:
+#   - the one-byte string "86" (serialized [0x84]['8']['6'], 0x84 =
+#     0x80 | 2*len) feeds the "area_code" field of ALL three phone flows
+#     (login_by_phone_V2, send_sms_code_v2, bind_mobile_by_sms_V2);
+#   - StringUtils.phoneRegExp "^1[3456789]\d{9}$" (17 bytes, header 0xa2
+#     = 0x80 | 2*17) is the shared client-side validator.
+# Both are replaced in place, byte-for-byte, same serialization slots.
+AREA_CODE_OLD = b"\x84\x38\x36"          # len-2 string "86" (+ header)
+AREA_CODE_NEW = b"\x84\x39\x31"          # len-2 string "91" (+ header)
+PHONE_REGEXP_OLD = b"^1[3456789]\\d{9}$"  # 17 bytes
+PHONE_REGEXP_NEW = b"^[0-9]{5,13}(?:)$"   # 17 bytes
+
 SO_PAGE_ALIGN = 16384               # original APK aligns .so to 16 KiB pages
 DEFAULT_ALIGN = 4
 
@@ -287,6 +305,65 @@ def patch_libapp(data):
     return bytes(data)
 
 
+def _find_exactly_one(data, needle, what):
+    hits, start = [], 0
+    while True:
+        i = data.find(needle, start)
+        if i < 0:
+            break
+        hits.append(i)
+        start = i + 1
+    if len(hits) != 1:
+        raise PatchError(
+            f"libapp.so: expected exactly 1 occurrence of {what}, found "
+            f"{len(hits)} at {[hex(h) for h in hits]}")
+    return hits[0]
+
+
+def patch_libapp_phone(data):
+    """v3: international (+91) phone login.
+
+    Two same-length, in-place byte patches inside the Dart AOT snapshot's
+    one-byte-string cluster (objects are [header=0x80|2*len][data]):
+      a) area-code string "86" -> "91"
+      b) phone validation regex  ^1[3456789]\\d{9}$  ->  ^[0-9]{5,13}(?:)$
+    Lengths and headers are unchanged, so the snapshot's object table
+    (which stores lengths separately) stays consistent.
+    """
+    data = bytearray(data)
+
+    # a) area code ------------------------------------------------------------
+    # a separate canonical "91" string may already exist elsewhere in the
+    # snapshot (it does, around 0x18cade) - only our "86" object changes.
+    pre_count_91 = bytes(data).count(AREA_CODE_NEW)
+    i = _find_exactly_one(data, AREA_CODE_OLD, 'len-2 string "86"')
+    if data[i] != 0x84:
+        raise PatchError("libapp.so: area-code header byte is not 0x84")
+    data[i:i + 3] = AREA_CODE_NEW
+    log(f'libapp.so: area code "86" -> "91" (string object at 0x{i:x})')
+    if bytes(data).count(AREA_CODE_OLD) != 0:
+        raise PatchError('libapp.so: len-2 string "86" still present')
+    if bytes(data).count(AREA_CODE_NEW) != pre_count_91 + 1:
+        raise PatchError("libapp.so: len-2 string 91 count != pre+1")
+
+    # b) phone regexp ---------------------------------------------------------
+    if len(PHONE_REGEXP_OLD) != len(PHONE_REGEXP_NEW):
+        raise PatchError("libapp.so: phone regexp lengths differ")
+    j = _find_exactly_one(data, PHONE_REGEXP_OLD, "phone regexp")
+    if data[j - 1] != 0xA2:  # 0x80 | 2*17
+        raise PatchError(f"libapp.so: phone regexp header is "
+                         f"{data[j-1]:#x}, expected 0xa2")
+    data[j:j + len(PHONE_REGEXP_OLD)] = PHONE_REGEXP_NEW
+    log(f"libapp.so: phone regexp {PHONE_REGEXP_OLD.decode()!r} -> "
+        f"{PHONE_REGEXP_NEW.decode()!r} (0x{j:x}, 17 bytes, same slot)")
+    if bytes(data).count(PHONE_REGEXP_OLD) != 0:
+        raise PatchError("libapp.so: old phone regexp still present")
+    if bytes(data).count(PHONE_REGEXP_NEW) != 1:
+        raise PatchError("libapp.so: new phone regexp count != 1")
+
+    return bytes(data)
+
+
 # ---------------------------------------------------------------------------
 # ZIP repack (preserves compression + replicates the original alignment)
 # ---------------------------------------------------------------------------
@@ -431,6 +508,20 @@ def verify_output(src_path, dst_path, expected_diffs):
         raise PatchError("libapp.so missing broken version-check URL")
     if LIBAPP_BREAK[0].encode() in la:
         raise PatchError("libapp.so still contains working version-check URL")
+    # v3 phone-login assertions
+    la_src = zsrc.read("lib/arm64-v8a/libapp.so")
+    want_91 = la_src.count(AREA_CODE_NEW) + 1
+    if AREA_CODE_OLD in la:
+        raise PatchError('libapp.so still contains len-2 string "86"')
+    if la.count(AREA_CODE_NEW) != want_91:
+        raise PatchError(f"libapp.so: len-2 91 count {la.count(AREA_CODE_NEW)}"
+                         f" != {want_91}")
+    if PHONE_REGEXP_OLD in la:
+        raise PatchError("libapp.so still contains CN-only phone regexp")
+    if la.count(PHONE_REGEXP_NEW) != 1:
+        raise PatchError("libapp.so: international phone regexp count != 1")
+    log("libapp.so: version-check URL broken, area code +91, "
+        "international phone regexp - all verified")
 
     # alignment of stored entries must mirror the original
     with open(dst_path, "rb") as f:
@@ -460,24 +551,27 @@ def main():
     src, dst = sys.argv[1], sys.argv[2]
     z = zipfile.ZipFile(src)
 
-    log("=== v2 patch: minimal, sort-safe, no version spoofing ===")
+    log("=== v3 patch: update-stopper + international phone login (+91) ===")
     log(f"input: {src}")
 
     log("--- stage 1: lib/arm64-v8a/libapp.so (break version-check endpoint) ---")
     new_libapp = patch_libapp(z.read("lib/arm64-v8a/libapp.so"))
 
-    log(f"--- stage 2: {HOTFIX_DEX} (break hot-patch endpoint, sort-safe) ---")
+    log("--- stage 2: libapp.so (area code +91 + international phone regexp) ---")
+    new_libapp = patch_libapp_phone(new_libapp)
+
+    log(f"--- stage 3: {HOTFIX_DEX} (break hot-patch endpoint, sort-safe) ---")
     new_dex = patch_dex_string(z.read(HOTFIX_DEX), HOTFIX_DEX,
                                DEX_HOTFIX_URL[0], DEX_HOTFIX_URL[1])
 
-    log("--- stage 3: repack ---")
+    log("--- stage 4: repack ---")
     replacements = {
         "lib/arm64-v8a/libapp.so": new_libapp,
         HOTFIX_DEX: new_dex,
     }
     repack_apk(src, dst, replacements)
 
-    log("--- stage 4: verify ---")
+    log("--- stage 5: verify ---")
     verify_output(src, dst, expected_diffs=list(replacements))
 
 
