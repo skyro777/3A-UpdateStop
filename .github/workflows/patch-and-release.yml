@@ -17,9 +17,9 @@ jobs:
       KEYSTORE: "apk-repo/ci/3amod.keystore"
       KS_PASS: "3AUpdateStop!2025"
       KS_ALIAS: "3amod"
-      OUT_APK: "3A-CLOUD-GAMING-2.7.32-NOUPDATE.apk"
+      OUT_APK: "3A-CLOUD-GAMING-2.7.32-NOUPDATE-INTL-PHONE.apk"
       OLD_TAG: "v2.7.32-noupdate"
-      NEW_TAG: "v2.7.32-noupdate.2"
+      NEW_TAG: "v2.7.32-noupdate.3"
 
     steps:
       - name: Checkout repository (sources) with Git LFS
@@ -58,7 +58,7 @@ jobs:
           echo "BT_DIR=$BT_DIR" >> "$GITHUB_ENV"
           chmod +x "$BT_DIR/apksigner" "$BT_DIR/zipalign" "$BT_DIR/aapt" "$BT_DIR/dexdump"
 
-      - name: Run patcher (v2 - minimal, sort-safe, no version spoofing)
+      - name: Run patcher (v3 - update-stopper + international phone login)
         shell: bash
         run: |
           set -euo pipefail
@@ -145,68 +145,88 @@ jobs:
         shell: bash
         run: |
           cat > release-notes.md <<'EOF'
-          # 3A Cloud Gaming 2.7.32 - Update-Stop Edition (rev 2, crash fixed)
+          # 3A Cloud Gaming 2.7.32 - No-Update + International Phone Login
 
-          ## What was fixed vs the first release
+          ## Why this build exists (WeChat login status - read this first)
 
-          The first build (`v2.7.32-noupdate`) crashed on launch (black screen
-          2-3 s, then crash) with:
+          **WeChat login is currently broken for EVERYONE - including the
+          official app and every mod - because 3ayx removed the WeChat
+          login endpoints from their backend around 30 Nov 2026:**
 
-          ```
-          java.lang.ClassNotFoundException: Didn't find class "com.sayx.sagame.CloudGame"
-          Zip open failed: Failure to verify dex file '...classes8.dex':
-          Out-of-order string_ids: '9.9.99' then '200'
-          ```
+          | Endpoint | Status (verified 2026-12-01, all 10 A records) |
+          |---|---|
+          | `POST /3agame/resource_manage/login_by_wx` | **404 - route removed** |
+          | `POST /3agame/resource_manage/get_wx_ticket` (WeChat scan-login params) | **404 - route removed** |
+          | `POST /3agame/resource_manage/gettoken` | **404 - route removed** |
 
-          Cause: that build rewrote the BuildConfig version string
-          `2.7.32` -> `9.9.99` inside `classes8.dex`. DEX string tables must
-          stay sorted by UTF-16 code point order; `9` sorts after `2`, so
-          Android's verifier rejected the whole `classes8.dex` and the
-          Application class could not be loaded.
+          Consequences:
+          - the WeChat scan-login (QR) button can no longer get its
+            parameters, so **the QR code never appears** (this is exactly
+            what users observed - not a bug in any APK);
+          - the native WeChat SSO button would fail even with a perfect
+            signature, because the final code-to-session exchange
+            (`login_by_wx`) no longer exists server-side;
+          - the official 2.7.37 app and the H5 client (play.3ayx.net, which
+            still calls `login_by_wx` in its JS) are equally dead;
+          - the Brazilian "unlimited time" mods (signed with 3ayx's own
+            leaked certificate!) worked until ~28-30 Nov 2026 and are now
+            equally unable to complete a fresh WeChat login.
 
-          This build:
-          - no longer touches that string at all (it is unused by any code)
-          - no longer spoofs versionName/versionCode anywhere: the manifest
-            keeps `2.7.32 (160749)`, so the app reports its real version to
-            3A's servers exactly like the genuine build (safest for login)
-          - every DEX patch is proven sort-safe before it is applied, and all
-            59,838 string-table entries are re-validated after patching
-          - `dexdump` (the same verifier Android uses on-device) must accept
-            every DEX file before this release is published
+          WeChat SSO on a re-signed build additionally requires the 3ayx
+          signing certificate (MD5 `32a5bf5af1294ad89bf1d8d25306c64e`); the
+          cert holder's key is not publicly available, so no re-signed build
+          can ever pass WeChat's signature check for the SSO button.
 
-          ## What is patched (2 ZIP entries out of 6,952)
+          ## What IS patched in this build
+
+          The only login channels 3A's backend still supports are
+          phone/SMS-based - but the app hard-codes the Chinese country code
+          and a mainland-China phone-number format. This build unlocks
+          **international phone login (India / +91)**:
 
           | File | Change | Purpose |
           |---|---|---|
-          | `lib/arm64-v8a/libapp.so` | `version_manage/get_info` -> `version_manage/get_inf0` | Breaks the only data source of the post-login update popup ("发现新版本 V2.7.36 / 抢先体验"). The request now fails exactly like the offline case, so the UpgradeDialog is never triggered |
+          | `lib/arm64-v8a/libapp.so` | Dart string `"86"` -> `"91"` | The area code sent by ALL three phone flows (`login_by_phone_V2`, `send_sms_code_v2`, `bind_mobile_by_sms_V2`) is now India instead of China. Verified by direct backend probe: `send_sms_code_v2` with `area_code "91"` is accepted (proceeds to the Tencent captcha step) |
+          | `lib/arm64-v8a/libapp.so` | phone regexp `^1[3456789]\d{9}$` -> `^[0-9]{5,13}(?:)$` | The shared client-side validator (used by login, SMS-code request and phone binding) now accepts international 5-13 digit numbers instead of 11-digit mainland-China numbers only |
+          | `lib/arm64-v8a/libapp.so` | `version_manage/get_info` -> `version_manage/get_inf0` | Breaks the only data source of the post-login update popup. The request now fails exactly like the offline case, so the UpgradeDialog is never triggered |
           | `classes8.dex` | `version_manage/get_hotfix_info` -> `...get_hotfix_inf0` | Disables the native hot-patch engine that could bsdiff-replace the patched libapp.so from the server on every launch |
 
-          Everything else is byte-identical to the original APK, including
-          `AndroidManifest.xml` (versionName 2.7.32, versionCode 160749),
-          all 49 native libraries (16 KiB page-aligned,
-          `extractNativeLibs=false` preserved), all resources and all other
-          DEX files.
+          All replacements are same-length, in-place byte patches inside the
+          Dart snapshot's string cluster - object lengths, headers and the
+          snapshot layout are untouched. Everything else is byte-identical
+          to the original APK (6,952 ZIP entries, only 2 changed).
+
+          ## How to log in on this build
+
+          1. Open the app -> login screen (phone login is the default form).
+          2. Enter your **Indian mobile number** (10 digits, no +91 prefix -
+             the code is sent automatically).
+          3. Tap get-code (获取验证码); complete the Tencent slider captcha
+             when it appears; the SMS code arrives (this is the step that
+             was impossible before the patch).
+          4. Enter the 6-digit SMS code and log in. The account can be
+             phone-bound afterwards via the same +91 flow.
+
+          If the WeChat endpoints ever return server-side, the WeChat
+          scan-login button on this build will start working again by
+          itself (that flow does not depend on the APK signature).
 
           ## IMPORTANT before installing
 
-          1. **Uninstall the crashing build first.** This release keeps the
-             original versionCode (160749); the broken previous build carried
-             999999999, so Android refuses an in-place downgrade anyway. A
-             clean install also clears any stale hot-patch cache.
-          2. **WeChat login:** the WeChat client verifies the APK signature
-             registered for the app id (`wx6c9838146fd2cc29`) on WeChat Open
-             Platform. This build is re-signed (the original key is not
-             available), so WeChat login may fail with errCode -1. **Please
-             test and report the result** - if it fails, see the repository
-             README (WeChat login section) for the follow-up options.
-          3. Allow installs from unknown sources when prompted.
+          1. Allow installs from unknown sources when prompted.
+          2. Upgrading from `v2.7.32-noupdate.2` in place is fine (same
+             versionCode 160749, same signing key). Otherwise uninstall first.
+          3. WeChat login buttons: expected to fail until 3ayx restores the
+             backend routes - see the table above. Use phone login.
 
           ## Verification
 
           - `apksigner verify`: v1 + v2 pass
           - `zipalign -c -p 4`: pass (all 49 native libs remain 16 KiB page-aligned)
           - `dexdump`: all 10 DEX files parse cleanly, all string tables
-            verified sorted (the exact check Android 10 failed on before)
+            verified sorted
+          - patcher self-verification: area code + regex + URL patches all
+            assert their byte patterns before and after patching
           - `aapt badging`: `versionCode='160749' versionName='2.7.32'`
             (original values - no spoofing)
           - SHA-256 of the released APK is published alongside this release.
@@ -216,18 +236,19 @@ jobs:
           from the original LFS-stored binary.
           EOF
 
-      - name: Replace broken release, publish new one
+      - name: Publish new release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # remove the broken first release so nobody installs the crashing APK
+          # remove the broken first release (if it ever reappears) so nobody installs the crashing APK
           if gh release view "$OLD_TAG" -R skyro777/3A-UpdateStop > /dev/null 2>&1; then
             echo "deleting broken release $OLD_TAG"
             gh release delete "$OLD_TAG" -R skyro777/3A-UpdateStop --yes
             git -C apk-repo push origin ":refs/tags/$OLD_TAG" || true
           fi
+          # recreate this release if it already exists (idempotent re-runs)
           if gh release view "$NEW_TAG" -R skyro777/3A-UpdateStop > /dev/null 2>&1; then
             echo "recreating release $NEW_TAG"
             gh release delete "$NEW_TAG" -R skyro777/3A-UpdateStop --yes
@@ -235,7 +256,7 @@ jobs:
           fi
           gh release create "$NEW_TAG" \
             -R skyro777/3A-UpdateStop \
-            --title "3A Cloud Gaming 2.7.32 - No-Update Edition (rev 2, crash fixed)" \
+            --title "3A Cloud Gaming 2.7.32 - No-Update + International Phone Login (+91)" \
             --notes-file release-notes.md \
             "$OUT_APK" \
             release-sha256.txt
